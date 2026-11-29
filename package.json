@@ -1,0 +1,17 @@
+{
+  "name": "ambulance-route-optimizer",
+  "version": "1.0.0",
+  "description": "Google Maps for ambulances: hospital ranking, dispatch, live rerouting",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "ws": "^8.18.0"
+  }
+}

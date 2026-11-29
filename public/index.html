@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ambulance Route Optimizer</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="map"></div>
+
+  <!-- Top bar -->
+  <header class="topbar">
+    <div class="brand glass">
+      <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+        <circle cx="17" cy="17" r="16" fill="#ef4444"/>
+        <rect x="14" y="7" width="6" height="20" rx="1.5" fill="#fff"/>
+        <rect x="7" y="14" width="20" height="6" rx="1.5" fill="#fff"/>
+      </svg>
+      <div class="brand-text"><b>Ambulance</b><span>Route Optimizer</span></div>
+    </div>
+
+    <div class="search glass">
+      <span class="search-ico">🔍</span>
+      <input id="search" type="text" placeholder="Search for hospitals..." autocomplete="off">
+      <div id="search-results" class="search-results" hidden></div>
+    </div>
+
+    <div class="spacer"></div>
+
+    <div class="status glass">
+      <span id="live-dot" class="dot off"></span>
+      <span id="live-text">Connecting…</span>
+      <span class="sep"></span>
+      <span id="clock"></span>
+    </div>
+    <div class="avatar">K</div>
+  </header>
+
+  <!-- Left navigation -->
+  <nav class="sidebar glass">
+    <button class="nav active" data-view="map"><span>📍</span>Live Map</button>
+    <button class="nav" data-view="requests"><span>🔔</span>Emergency Requests</button>
+    <button class="nav" data-view="fleet"><span>🚑</span>Fleet Overview</button>
+    <button class="nav" data-view="hospitals"><span>🏥</span>Hospitals</button>
+    <button class="nav" data-view="analytics"><span>📊</span>Analytics</button>
+    <button class="nav" data-view="settings"><span>⚙️</span>Settings</button>
+  </nav>
+
+  <!-- Demo controls -->
+  <div class="toolbar" id="toolbar">
+    <button class="btn warn" id="btn-jam">🚦 Simulate traffic jam</button>
+    <button class="btn light" id="btn-clear">Clear jams</button>
+    <label class="speed glass">Speed
+      <select id="speed">
+        <option value="1">1x</option>
+        <option value="5">5x</option>
+        <option value="10" selected>10x</option>
+        <option value="20">20x</option>
+        <option value="40">40x</option>
+      </select>
+    </label>
+    <button class="btn light" id="btn-reset">↺ Reset</button>
+  </div>
+
+  <!-- Pages other than the live map -->
+  <section class="view card" id="view" hidden>
+    <h2 id="view-title"></h2>
+    <div id="view-body"></div>
+  </section>
+
+  <!-- Right panel -->
+  <aside class="panel" id="panel">
+    <section class="card" id="card-new">
+      <div class="card-head"><b>🚨 New Emergency</b></div>
+      <form id="form">
+        <label>Emergency type
+          <select id="f-type">
+            <option value="cardiac">🫀 Cardiac (heart)</option>
+            <option value="accident">🚗 Accident / Trauma</option>
+            <option value="stroke">🧠 Stroke / Neuro</option>
+            <option value="pregnancy">🤰 Pregnancy / Maternity</option>
+            <option value="child">🧒 Child emergency</option>
+            <option value="burns">🔥 Burns</option>
+            <option value="breathing">🫁 Breathing difficulty</option>
+            <option value="other">🩺 Other medical</option>
+          </select>
+        </label>
+        <div class="two">
+          <label>Priority
+            <select id="f-priority">
+              <option value="critical">High (critical)</option>
+              <option value="serious" selected>Medium (serious)</option>
+              <option value="minor">Low (minor)</option>
+            </select>
+          </label>
+          <label>Specialty
+            <select id="f-specialty">
+              <option value="auto">Auto (from type)</option>
+              <option value="cardiac">Cardiac</option>
+              <option value="trauma">Trauma</option>
+              <option value="neuro">Neuro</option>
+              <option value="maternity">Maternity</option>
+              <option value="pediatric">Pediatric</option>
+              <option value="burns">Burns</option>
+              <option value="general">General</option>
+            </select>
+          </label>
+        </div>
+        <label>Max hospital budget (₹, optional)
+          <input id="f-price" type="number" min="0" step="500" placeholder="e.g. 10000">
+        </label>
+        <div class="loc">
+          <span id="f-loc">📍 Click the map to set the patient's location</span>
+          <button type="button" class="btn light small" id="f-random">Random</button>
+        </div>
+        <button type="submit" class="btn primary" id="f-submit" disabled>Dispatch ambulance</button>
+      </form>
+    </section>
+
+    <section class="card" id="card-emergency" hidden></section>
+    <section class="card" id="card-ambulance" hidden></section>
+    <section class="card" id="card-routes" hidden></section>
+    <section class="card" id="card-hospitals" hidden></section>
+    <section class="card" id="card-log" hidden></section>
+  </aside>
+
+  <!-- Route comparison bar -->
+  <div class="bottombar glass" id="bottombar" hidden></div>
+
+  <div id="toasts"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="js/api.js"></script>
+  <script src="js/map.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

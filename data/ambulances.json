@@ -1,0 +1,8 @@
+[
+  { "id": "A-101", "name": "Ambulance A-101", "type": "ALS", "lat": 12.9756, "lng": 77.6066 },
+  { "id": "A-118", "name": "Ambulance A-118", "type": "BLS", "lat": 12.9352, "lng": 77.6245 },
+  { "id": "A-127", "name": "Ambulance A-127", "type": "ALS", "lat": 12.9915, "lng": 77.5520 },
+  { "id": "A-144", "name": "Ambulance A-144", "type": "BLS", "lat": 12.9784, "lng": 77.6408 },
+  { "id": "A-156", "name": "Ambulance A-156", "type": "ALS", "lat": 12.9100, "lng": 77.5850 },
+  { "id": "A-173", "name": "Ambulance A-173", "type": "ALS", "lat": 13.0358, "lng": 77.5970 }
+]

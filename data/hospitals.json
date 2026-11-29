@@ -1,0 +1,15 @@
+[
+  { "id": "h1", "name": "Manipal Hospital", "area": "Old Airport Road", "lat": 12.9582, "lng": 77.6481, "specialties": ["cardiac", "neuro", "trauma", "maternity", "general"], "price": 12000, "icu": true, "beds": 14 },
+  { "id": "h2", "name": "Narayana Health City", "area": "Bommasandra", "lat": 12.8087, "lng": 77.6927, "specialties": ["cardiac", "neuro", "pediatric", "general"], "price": 11000, "icu": true, "beds": 9 },
+  { "id": "h3", "name": "Fortis Hospital", "area": "Bannerghatta Road", "lat": 12.8954, "lng": 77.5993, "specialties": ["cardiac", "trauma", "neuro", "general"], "price": 13000, "icu": true, "beds": 6 },
+  { "id": "h4", "name": "St. John's Medical College Hospital", "area": "Koramangala", "lat": 12.9300, "lng": 77.6190, "specialties": ["trauma", "pediatric", "maternity", "general"], "price": 6000, "icu": true, "beds": 11 },
+  { "id": "h5", "name": "Victoria Hospital", "area": "Fort / KR Market", "lat": 12.9631, "lng": 77.5727, "specialties": ["trauma", "burns", "general"], "price": 1500, "icu": true, "beds": 3 },
+  { "id": "h6", "name": "Bowring & Lady Curzon Hospital", "area": "Shivajinagar", "lat": 12.9849, "lng": 77.6050, "specialties": ["trauma", "general"], "price": 1000, "icu": false, "beds": 5 },
+  { "id": "h7", "name": "Aster CMI Hospital", "area": "Hebbal", "lat": 13.0475, "lng": 77.5940, "specialties": ["cardiac", "neuro", "general"], "price": 12500, "icu": true, "beds": 8 },
+  { "id": "h8", "name": "M S Ramaiah Memorial Hospital", "area": "MSR Nagar", "lat": 13.0305, "lng": 77.5650, "specialties": ["trauma", "neuro", "cardiac", "general"], "price": 8000, "icu": true, "beds": 12 },
+  { "id": "h9", "name": "Sri Jayadeva Institute of Cardiology", "area": "Jayanagar", "lat": 12.9179, "lng": 77.5997, "specialties": ["cardiac"], "price": 2500, "icu": true, "beds": 2 },
+  { "id": "h10", "name": "Sakra World Hospital", "area": "Marathahalli", "lat": 12.9366, "lng": 77.6934, "specialties": ["neuro", "trauma", "cardiac", "general"], "price": 14000, "icu": true, "beds": 10 },
+  { "id": "h11", "name": "Mallya Hospital", "area": "Vittal Mallya Road", "lat": 12.9688, "lng": 77.5953, "specialties": ["general", "cardiac", "trauma"], "price": 11000, "icu": true, "beds": 4 },
+  { "id": "h12", "name": "Vani Vilas Women & Children Hospital", "area": "KR Market", "lat": 12.9606, "lng": 77.5733, "specialties": ["maternity", "pediatric"], "price": 1200, "icu": false, "beds": 6 },
+  { "id": "h13", "name": "Indira Gandhi Institute of Child Health", "area": "Near NIMHANS", "lat": 12.9407, "lng": 77.5958, "specialties": ["pediatric"], "price": 1000, "icu": true, "beds": 5 }
+]
