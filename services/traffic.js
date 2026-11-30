@@ -1,8 +1,13 @@
 // Simulated live traffic.
 // Traffic is a list of circular "zones". Inside a zone the road is slower by
-// `multiplier` (1.7 = 70% slower, 3.5 = very heavy jam).
+// `multiplier` (1.7 = 70% slower, 4 = very heavy jam).
 // Every route ETA is calculated by walking the route and slowing down the
 // parts that pass through a zone, so routes that avoid a jam really are faster.
+//
+// Zone kinds:
+//   ambient  - always there, light background congestion
+//   jam      - put there by the "Simulate traffic jam" button
+//   dynamic  - appears and disappears on its own (demo mode "auto traffic")
 const geo = require('./geo');
 
 let zones = [];
@@ -14,13 +19,22 @@ function classify(multiplier) {
   return 'free';
 }
 
-function addZone({ lat, lng, radius = 300, multiplier = 3.5, kind = 'jam' }) {
-  const zone = { id: nextId++, lat, lng, radius, multiplier, kind, level: classify(multiplier) };
+function addZone({ lat, lng, radius = 300, multiplier = 3.5, kind = 'jam', ttlMs = 0 }) {
+  const zone = {
+    id: nextId++,
+    lat,
+    lng,
+    radius,
+    multiplier,
+    kind,
+    level: classify(multiplier),
+    expiresAt: ttlMs ? Date.now() + ttlMs : null,
+  };
   zones.push(zone);
   return zone;
 }
 
-// Always-on background congestion so the map is not empty
+// Light background congestion so the map is not empty
 function seedAmbient() {
   zones = zones.filter((z) => z.kind !== 'ambient');
   [
@@ -31,13 +45,21 @@ function seedAmbient() {
   ].forEach((z) => addZone({ ...z, kind: 'ambient' }));
 }
 
+// Removes jams and dynamic traffic, keeps the ambient background
 function clearJams() {
-  zones = zones.filter((z) => z.kind !== 'jam');
+  zones = zones.filter((z) => z.kind === 'ambient');
 }
 
-function getZones() {
-  return zones;
+// Drops zones whose time is up. Returns true if something was removed.
+function purgeExpired() {
+  const before = zones.length;
+  const now = Date.now();
+  zones = zones.filter((z) => !z.expiresAt || z.expiresAt > now);
+  return zones.length !== before;
 }
+
+const getZones = () => zones;
+const countDynamic = () => zones.filter((z) => z.kind === 'dynamic').length;
 
 // Slow-down factor at a point (1 = free flow)
 function multiplierAt(pos) {
@@ -65,4 +87,4 @@ function routeEta(route, fromIdx = 0) {
 
 seedAmbient();
 
-module.exports = { addZone, clearJams, getZones, multiplierAt, routeEta, classify };
+module.exports = { addZone, clearJams, purgeExpired, getZones, countDynamic, multiplierAt, routeEta, classify };

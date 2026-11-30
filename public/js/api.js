@@ -1,5 +1,7 @@
 // Talks to the server: REST calls + the live WebSocket connection.
 const API = (() => {
+  let socket = null;
+
   async function request(method, url, body) {
     const res = await fetch(url, {
       method,
@@ -17,6 +19,7 @@ const API = (() => {
     function open() {
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       const ws = new WebSocket(`${proto}://${location.host}`);
+      socket = ws;
       ws.onopen = () => {
         retry = 1000;
         onStatus(true);
@@ -37,9 +40,19 @@ const API = (() => {
     open();
   }
 
+  // Sends a message over the WebSocket (used for GPS). Returns false if it is not connected.
+  function send(obj) {
+    if (socket && socket.readyState === 1) {
+      socket.send(JSON.stringify(obj));
+      return true;
+    }
+    return false;
+  }
+
   return {
     get: (url) => request('GET', url),
     post: (url, body) => request('POST', url, body || {}),
+    send,
     connect,
   };
 })();

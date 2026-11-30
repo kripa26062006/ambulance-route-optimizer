@@ -1,28 +1,38 @@
-// The simulation engine: the "brain" of the project.
+// The trip engine: the "brain" of the project, built around ONE ambulance and its driver.
 //
-// One emergency at a time goes through these phases:
-//   dispatched -> to_patient -> picked_up -> to_hospital -> arrived
+// A trip goes through these phases:
+//   planning -> to_patient -> at_patient -> to_hospital -> arrived      (or cancelled)
 //
 // While the ambulance drives, every few seconds the engine:
 //   1. asks the routing service for fresh routes from the ambulance's CURRENT position
-//   2. applies simulated traffic to every route to get a real ETA
+//   2. applies traffic to every route to get a real ETA
 //   3. switches to a better route automatically if it saves enough time
-//      (threshold + cooldown stop it from flip-flopping between routes)
-const fs = require('fs');
-const path = require('path');
+//      (a threshold + cooldown stop it from flip-flopping between routes)
+// Every 20 seconds it also re-ranks all hospitals. That is only a SUGGESTION:
+// the driver's own hospital choice is never changed behind their back.
+//
+// Two modes:
+//   live - the position comes from the phone/laptop GPS (browser -> WebSocket)
+//   demo - the engine moves the ambulance itself so it can be shown without driving
 const geo = require('./geo');
 const traffic = require('./traffic');
 const dispatch = require('./dispatch');
+const hospitalSvc = require('./hospitals');
 const routing = require('../routes/routing');
 
-const TICK_MS = 500; // how often the ambulance moves (real time)
-const REROUTE_CHECK_MS = 5000; // how often we look for a better route (real time)
+const TICK_MS = 500; // how often the ambulance moves / data is pushed (real time)
+const REROUTE_CHECK_MS = 5000; // how often we look for a better route
+const RERANK_MS = 20000; // how often hospitals are re-ranked
+const TRAFFIC_MS = 20000; // how often demo mode may create random congestion
 const COOLDOWN_MS = 12000; // min time between two automatic route switches
 const MIN_SAVING_SEC = 30; // only switch if it saves at least this much...
 const MIN_SAVING_PCT = 0.1; // ...or 10% of the remaining time, whichever is bigger
 const MAX_THRESHOLD_SEC = 90; // but never ask for more than 90 seconds of saving
-const PICKUP_PAUSE_MS = 2500;
-const BOUNDS = { latMin: 12.7, latMax: 13.3, lngMin: 77.3, lngMax: 77.9 }; // Bengaluru area
+const OFF_ROUTE_M = 60; // further than this from the route = off route
+const ARRIVE_M = 40; // closer than this to the destination = arrived
+const GPS_STALE_MS = 15000;
+const PICKUP_PAUSE_MS = 2500; // demo mode: pause at the patient
+const DEFAULT_POS = [12.9716, 77.5946]; // Bengaluru centre, used until the first GPS fix
 
 const TYPE_TO_SPECIALTY = {
   cardiac: 'cardiac',
@@ -35,28 +45,30 @@ const TYPE_TO_SPECIALTY = {
   other: 'general',
 };
 
-const hospitals = JSON.parse(fs.readFileSync(path.join(__dirname, '../data/hospitals.json'), 'utf8'));
-const ambulanceSeed = JSON.parse(fs.readFileSync(path.join(__dirname, '../data/ambulances.json'), 'utf8'));
+const MOVING = ['to_patient', 'at_patient', 'to_hospital'];
 
-let ambulances = freshFleet();
-let requests = [];
-let emergency = null;
-let active = null; // the ambulance handling the current emergency
-let leg = null; // the leg of the trip currently being driven
-let speed = Number(process.env.SIM_SPEED) || 10; // simulation speed multiplier
+// ---------- state ----------
+let mode = 'demo';
+let speed = Number(process.env.SIM_SPEED) || 10; // demo speed multiplier
+let autoTraffic = true;
+const amb = { id: 'A-127', name: 'Ambulance A-127', pos: [...DEFAULT_POS], hasFix: false, gpsAt: 0, accuracy: null, speedKmh: null };
+let hospitals = [];
+let hospInfo = { source: 'sample', warning: null, center: null };
+let hospVersion = 0;
+let sentHospVersion = -1;
+let loadingHosp = false;
+let trip = null;
+let leg = null;
+let history = [];
 let events = [];
 let eventSeq = 0;
-let emSeq = 0;
+let tripSeq = 0;
 let legSeq = 0;
 let dirty = true;
 let rerouting = false;
+let reranking = false;
 let forceNext = false;
-let pickupTimer = null;
 let listeners = [];
-
-function freshFleet() {
-  return ambulanceSeed.map((a) => ({ ...a, status: 'Available', pos: [a.lat, a.lng] }));
-}
 
 // ---------- helpers ----------
 function fmtDur(sec) {
@@ -79,16 +91,24 @@ function httpError(status, message) {
   return e;
 }
 
-function activeRoute() {
-  return leg.routes.find((r) => r.id === leg.activeId);
+function checkLatLng(lat, lng) {
+  if (typeof lat !== 'number' || typeof lng !== 'number' || Number.isNaN(lat) || Number.isNaN(lng)) {
+    throw httpError(400, 'lat and lng must be numbers.');
+  }
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) throw httpError(400, 'That location is not on Earth.');
 }
 
-function position() {
-  const r = activeRoute();
-  return geo.pointAtDistance(r.coords, r.cum, leg.travelled);
+const activeRoute = () => leg && leg.routes.find((r) => r.id === leg.activeId);
+
+function setPos(pos) {
+  if (trip && MOVING.includes(trip.phase)) {
+    const d = geo.haversine(amb.pos, pos);
+    if (d < 500) trip.distanceM += d;
+  }
+  amb.pos = pos;
 }
 
-// Gives the routes ids and labels (Fastest / Shorter / Low Traffic)
+// Gives the routes ids and labels (Fastest / Low Traffic / Shorter / Alternate)
 function finalize(list) {
   list.sort((a, b) => a.eta - b.eta);
   list.forEach((r, i) => (r.id = 'r' + (i + 1)));
@@ -106,7 +126,6 @@ function finalize(list) {
     });
     if (!(rest[lowIdx].trafficDelay < fastest.trafficDelay)) lowIdx = -1;
   }
-  // each label is used at most once: Low Traffic first, then the shortest of the rest
   let shortIdx = -1;
   rest.forEach((r, i) => {
     if (i === lowIdx || r.distance >= fastest.distance) return;
@@ -175,64 +194,89 @@ function pubRoute(r) {
   };
 }
 
-function pubEm(e) {
+function pubTrip(t) {
+  if (!t) return null;
   return {
-    id: e.id,
-    type: e.type,
-    priority: e.priority,
-    specialty: e.specialty,
-    lat: e.lat,
-    lng: e.lng,
-    address: e.address,
-    reportedAt: e.reportedAt,
-    phase: e.phase,
-    maxPrice: e.maxPrice,
-    ambulanceId: e.ambulanceId,
-    ambulanceName: e.ambulanceName,
-    hospitalId: e.hospital ? e.hospital.id : null,
-    hospitalName: e.hospital ? e.hospital.name : null,
-    budgetRelaxed: e.budgetRelaxed,
+    id: t.id,
+    phase: t.phase,
+    type: t.type,
+    priority: t.priority,
+    specialty: t.specialty,
+    maxPrice: t.maxPrice,
+    patient: t.patient,
+    onBoard: t.onBoard,
+    hospitalId: t.hospital ? t.hospital.id : null,
+    hospitalName: t.hospital ? t.hospital.name : null,
+    hospital: t.hospital,
+    suggestedId: t.suggestedId,
+    manual: t.manual,
+    budgetRelaxed: t.budgetRelaxed,
+    startedAt: t.startedAt,
+    endedAt: t.endedAt || null,
+    reroutes: t.reroutes,
+    hospitalChanges: t.hospitalChanges,
+    distanceM: Math.round(t.distanceM),
+    durationSec: Math.round(t.clockSec),
   };
 }
 
 function tickData() {
-  if (!active || !emergency) return { ambulance: null };
+  const now = Date.now();
   const out = {
-    ambulance: { id: active.id, name: active.name, pos: active.pos, status: active.status, phase: emergency.phase },
+    ambulance: {
+      id: amb.id,
+      name: amb.name,
+      pos: amb.pos,
+      hasFix: amb.hasFix,
+      accuracy: amb.accuracy,
+      speedKmh: amb.speedKmh,
+      gpsStale: mode === 'live' && (!amb.gpsAt || now - amb.gpsAt > GPS_STALE_MS),
+    },
+    phase: trip ? trip.phase : null,
     eta: null,
     remainingDistance: null,
+    arrivalAt: null,
     next: null,
     progress: 0,
     legKind: null,
+    hospitalEta: null,
   };
   if (leg) {
     const r = activeRoute();
     const idx = geo.pointAtDistance(r.coords, r.cum, leg.travelled).idx;
     out.eta = traffic.routeEta(r, idx);
+    out.arrivalAt = now + out.eta * 1000;
     out.remainingDistance = (r.total - leg.travelled) * r.scale;
     out.next = nextStep(r, leg.travelled * r.scale);
     out.progress = leg.travelled / r.total;
     out.legKind = leg.kind;
   }
+  if (trip && trip.hospital) {
+    const e = trip.ranked.find((x) => x.id === trip.hospital.id);
+    if (e) out.hospitalEta = e.etaSec;
+  }
   return out;
 }
 
-function fullSnapshot() {
-  return {
+function fullSnapshot(withHospitals = true) {
+  const snap = {
     type: 'full',
+    mode,
     speed,
-    hospitals,
-    ambulances: ambulances.map((a) => ({ id: a.id, name: a.name, type: a.type, status: a.status, pos: a.pos })),
+    autoTraffic,
     zones: traffic.getZones(),
-    emergency: emergency ? pubEm(emergency) : null,
-    ranked: emergency ? emergency.ranked : [],
+    trip: pubTrip(trip),
+    ranked: trip ? trip.ranked : [],
     leg: leg
       ? { id: leg.id, kind: leg.kind, target: leg.target, activeId: leg.activeId, routes: leg.routes.map(pubRoute) }
       : null,
     events,
-    requests: requests.map(pubEm),
+    trips: history.slice(0, 30),
+    hospitalsInfo: { source: hospInfo.source, warning: hospInfo.warning, count: hospitals.length },
     live: tickData(),
   };
+  if (withHospitals) snap.hospitals = hospitals;
+  return snap;
 }
 
 function emit(msg) {
@@ -242,65 +286,120 @@ function emit(msg) {
 function flush() {
   if (dirty) {
     dirty = false;
-    emit(fullSnapshot());
-  } else if (active) {
+    const withH = hospVersion !== sentHospVersion;
+    sentHospVersion = hospVersion;
+    emit(fullSnapshot(withH));
+  } else {
     emit({ type: 'tick', speed, live: tickData() });
   }
 }
 
-// ---------- the trip ----------
+// ---------- hospitals ----------
+async function loadHospitals(lat, lng) {
+  const res = await hospitalSvc.load(lat, lng);
+  hospitals = res.list;
+  hospInfo = { source: res.source, warning: res.warning, center: [lat, lng] };
+  hospVersion++;
+  dirty = true;
+  return hospitals;
+}
+
+// Reloads the list when the ambulance has moved far from where it was loaded
+function maybeReloadHospitals() {
+  if (loadingHosp) return;
+  if (hospInfo.center && geo.haversine(hospInfo.center, amb.pos) < 6000) return;
+  loadingHosp = true;
+  loadHospitals(amb.pos[0], amb.pos[1])
+    .catch((e) => console.warn('[hospitals] reload failed:', e.message))
+    .finally(() => (loadingHosp = false));
+}
+
+function hospitalById(id) {
+  return hospitals.find((h) => h.id === id);
+}
+
+// ---------- driving ----------
 async function startLeg(kind, target) {
   const id = ++legSeq;
-  const raws = await routing.getRoutes(active.pos, target);
+  if (geo.haversine(amb.pos, target) < ARRIVE_M) {
+    leg = null;
+    onArrive(kind);
+    return;
+  }
+  const raws = await routing.getRoutes(amb.pos, target);
   const routes = finalize(raws.map(routing.prepare).sort((a, b) => a.eta - b.eta).slice(0, 3));
-  leg = { id, kind, target, routes, activeId: routes[0].id, travelled: 0, lastSwitchAt: 0 };
+  leg = { id, kind, target, routes, activeId: routes[0].id, travelled: 0, idx: 0, lastSwitchAt: 0, offSince: 0 };
   dirty = true;
 }
 
-function onArrive() {
-  const kind = leg.kind;
-  active.pos = [...leg.target];
-  const emId = emergency.id;
-  leg = null;
+function finishTrip(outcome) {
+  trip.phase = outcome;
+  trip.endedAt = Date.now();
+  history.unshift({
+    ...pubTrip(trip),
+    hospital: undefined,
+    patientAddress: trip.patient.address,
+    hospitalName: trip.hospital ? trip.hospital.name : null,
+  });
+  history = history.slice(0, 50);
+}
 
+function onArrive(kind) {
+  if (!trip) return;
+  leg = null;
+  const tripId = trip.id;
   if (kind === 'pickup') {
-    emergency.phase = 'picked_up';
-    active.status = 'Patient on board';
-    addEvent('success', `Patient picked up by ${active.name}. Heading to ${emergency.hospital.name}.`);
-    pickupTimer = setTimeout(async () => {
-      if (!emergency || emergency.id !== emId) return;
-      emergency.phase = 'to_hospital';
-      active.status = 'En route to hospital';
-      const h = emergency.hospital;
-      await startLeg('hospital', [h.lat, h.lng]);
-      addEvent('info', `Driving to ${h.name}.`);
-    }, PICKUP_PAUSE_MS);
+    trip.phase = 'at_patient';
+    addEvent('success', 'Reached the patient.');
+    if (mode === 'demo') {
+      setTimeout(() => {
+        if (trip && trip.id === tripId && trip.phase === 'at_patient') markPickedUp().catch(() => {});
+      }, PICKUP_PAUSE_MS);
+    }
   } else {
-    emergency.phase = 'arrived';
-    const amb = active;
-    amb.status = 'Available';
-    active = null;
-    addEvent('success', `${amb.name} reached ${emergency.hospital.name}. Patient handed over.`);
+    finishTrip('arrived');
+    addEvent('success', `Reached ${trip.hospital.name}. Patient handed over.`);
   }
   dirty = true;
 }
 
+function checkArrival() {
+  if (!leg || !trip) return;
+  const r = activeRoute();
+  const close = geo.haversine(amb.pos, leg.target) <= ARRIVE_M;
+  const end = mode === 'demo' && leg.travelled >= r.total - 2;
+  if (close || end) {
+    if (end) setPos([...leg.target]);
+    onArrive(leg.kind);
+  }
+}
+
 function tick() {
-  if (leg && active) {
+  const now = Date.now();
+  if (traffic.purgeExpired()) dirty = true;
+  if (trip && MOVING.includes(trip.phase)) {
+    trip.clockSec += (TICK_MS / 1000) * (mode === 'demo' ? speed : 1);
+  }
+  if (leg && trip && mode === 'demo') {
     const r = activeRoute();
     const here = geo.pointAtDistance(r.coords, r.cum, leg.travelled).pos;
     const slow = traffic.multiplierAt(here); // the ambulance really slows down inside a jam
     const v = r.total / r.duration / slow; // metres/second along the route
     leg.travelled = Math.min(r.total, leg.travelled + v * (TICK_MS / 1000) * speed);
-    active.pos = geo.pointAtDistance(r.coords, r.cum, leg.travelled).pos;
-    if (leg.travelled >= r.total - 2) onArrive();
+    setPos(geo.pointAtDistance(r.coords, r.cum, leg.travelled).pos);
+    amb.speedKmh = v * 3.6;
+    amb.hasFix = true;
+    amb.gpsAt = now;
+    checkArrival();
+  } else if (mode === 'demo') {
+    amb.speedKmh = 0;
   }
   flush();
 }
 
 // Looks for a better route from where the ambulance is right now
 async function checkReroute(force = false) {
-  if (!leg || !active) return;
+  if (!leg || !trip) return;
   if (rerouting) {
     if (force) forceNext = true;
     return;
@@ -309,42 +408,54 @@ async function checkReroute(force = false) {
   const legId = leg.id;
   try {
     const cur = activeRoute();
-    const travelled = leg.travelled;
-    const { pos, idx } = geo.pointAtDistance(cur.coords, cur.cum, travelled);
+    const pos = [...amb.pos];
+    const snap = geo.snapToPolyline(cur.coords, cur.cum, pos, leg.idx || 0);
+    const offRoute = snap.dist > Math.max(OFF_ROUTE_M, amb.accuracy || 0);
 
     const raws = await routing.getRoutes(pos, leg.target);
     if (!leg || leg.id !== legId) return; // trip changed while we were waiting
 
     const fresh = raws.map(routing.prepare);
+    const doForce = force || forceNext;
+    forceNext = false;
 
-    // Which fresh route is "the same road" as the one we are driving on?
     let stay = null;
-    let bestOverlap = 0;
-    for (const f of fresh) {
-      const o = similarity(f, cur, idx);
-      if (o > bestOverlap) {
-        bestOverlap = o;
-        stay = f;
+    if (!offRoute) {
+      // Which fresh route is "the same road" as the one we are driving on?
+      let bestOverlap = 0;
+      for (const f of fresh) {
+        const o = similarity(f, cur, snap.idx);
+        if (o > bestOverlap) {
+          bestOverlap = o;
+          stay = f;
+        }
       }
-    }
-    if (!stay || bestOverlap < 0.6) {
-      stay = routing.prepare(sliceRoute(cur, idx, pos, travelled));
-      fresh.push(stay);
+      if (!stay || bestOverlap < 0.6) {
+        stay = routing.prepare(sliceRoute(cur, snap.idx, pos, snap.travelled));
+        fresh.push(stay);
+      }
     }
 
     const sorted = [...fresh].sort((a, b) => a.eta - b.eta);
     const best = sorted[0];
-    const saving = stay.eta - best.eta;
-    const threshold = Math.min(MAX_THRESHOLD_SEC, Math.max(MIN_SAVING_SEC, MIN_SAVING_PCT * stay.eta));
-    const cooledDown = Date.now() - leg.lastSwitchAt > COOLDOWN_MS;
-    const doForce = force || forceNext;
-    forceNext = false;
-
-    let chosen = stay;
+    let chosen = stay || best;
     let switched = false;
-    if (best !== stay && saving > threshold && (doForce || cooledDown)) {
-      chosen = best;
+    let saving = 0;
+    let reason = '';
+
+    if (offRoute) {
       switched = true;
+      chosen = best;
+      reason = 'Off route. New route calculated.';
+    } else {
+      saving = stay.eta - best.eta;
+      const threshold = Math.min(MAX_THRESHOLD_SEC, Math.max(MIN_SAVING_SEC, MIN_SAVING_PCT * stay.eta));
+      const cooledDown = Date.now() - leg.lastSwitchAt > COOLDOWN_MS;
+      if (best !== stay && saving > threshold && (doForce || cooledDown)) {
+        chosen = best;
+        switched = true;
+        reason = `Rerouted ${chosen.via.replace(/^Via/, 'via')}. Saves ${fmtDur(saving)}.`;
+      }
     }
 
     let top = sorted.slice(0, 3);
@@ -354,9 +465,12 @@ async function checkReroute(force = false) {
     leg.routes = top;
     leg.activeId = chosen.id;
     leg.travelled = 0; // new routes start at the ambulance's current position
+    leg.idx = 0;
+    leg.offSince = 0;
     if (switched) {
       leg.lastSwitchAt = Date.now();
-      addEvent('reroute', `Rerouted ${chosen.via.replace(/^Via/, 'via')}. Saves ${fmtDur(saving)}.`);
+      if (!offRoute) trip.reroutes++;
+      addEvent(offRoute ? 'warn' : 'reroute', reason);
     }
     dirty = true;
   } catch (err) {
@@ -366,66 +480,242 @@ async function checkReroute(force = false) {
   }
 }
 
-// ---------- actions used by the API ----------
-async function createEmergency(input) {
-  if (emergency && emergency.phase !== 'arrived') {
-    throw httpError(409, 'An emergency is already in progress. Wait for it to finish or press Reset.');
+// Re-ranks the hospitals. Only the SUGGESTION can change, never the driver's choice.
+async function reRank() {
+  if (reranking || !trip || !['to_patient', 'at_patient', 'to_hospital'].includes(trip.phase)) return;
+  reranking = true;
+  const tripId = trip.id;
+  try {
+    const from = trip.phase === 'to_hospital' ? [...amb.pos] : [trip.patient.lat, trip.patient.lng];
+    const { ranked } = await dispatch.rankHospitals({
+      hospitals,
+      from,
+      need: trip.specialty,
+      priority: trip.priority,
+      maxPrice: trip.maxPrice,
+    });
+    if (!trip || trip.id !== tripId || !ranked.length) return;
+    trip.ranked = ranked;
+    const top = ranked[0];
+    const cur = ranked.find((x) => x.id === trip.suggestedId);
+    if (top.id !== trip.suggestedId && (!cur || top.score < cur.score - 2)) {
+      trip.suggestedId = top.id;
+      if (!trip.hospital || top.id !== trip.hospital.id) {
+        const h = hospitalById(top.id);
+        if (h) addEvent('info', `${h.name} now looks like the best hospital (${top.why}).`);
+      }
+    }
+    dirty = true;
+  } catch (err) {
+    console.warn('[rerank] failed:', err.message);
+  } finally {
+    reranking = false;
   }
-  const { lat, lng } = input;
+}
+
+// Demo mode: random congestion appears (and clears) ahead, so routes really change
+function randomTraffic() {
+  if (mode !== 'demo' || !autoTraffic || !leg || !trip) return;
+  if (traffic.countDynamic() >= 2 || Math.random() < 0.4) return;
+  const r = activeRoute();
+  const remaining = r.total - leg.travelled;
+  if (remaining < 700) return;
+  const d = leg.travelled + remaining * (0.25 + Math.random() * 0.45);
+  const { pos } = geo.pointAtDistance(r.coords, r.cum, d);
+  traffic.addZone({
+    lat: pos[0],
+    lng: pos[1],
+    radius: 300,
+    multiplier: 2.6 + Math.random(),
+    kind: 'dynamic',
+    ttlMs: 45000 + Math.random() * 45000,
+  });
+  addEvent('warn', 'Congestion building up ahead.');
+}
+
+// ---------- actions used by the API ----------
+async function planTrip(input) {
+  if (trip && MOVING.includes(trip.phase)) {
+    throw httpError(409, 'A trip is already in progress. End it first.');
+  }
+  const onBoard = !!input.onBoard;
+  let lat = input.lat;
+  let lng = input.lng;
+  if (onBoard) [lat, lng] = amb.pos;
+  checkLatLng(lat, lng);
+
   const type = TYPE_TO_SPECIALTY[input.type] ? input.type : 'other';
   const priority = ['critical', 'serious', 'minor'].includes(input.priority) ? input.priority : 'serious';
-  const specialty = input.specialty && input.specialty !== 'auto' ? input.specialty : TYPE_TO_SPECIALTY[type];
+  const specialty = TYPE_TO_SPECIALTY[type];
   const maxPrice = Number(input.maxPrice) > 0 ? Number(input.maxPrice) : null;
 
-  const amb = dispatch.pickAmbulance(ambulances, [lat, lng]);
-  if (!amb) throw httpError(409, 'No ambulance is available right now.');
+  await loadHospitals(lat, lng);
+  if (!hospitals.length) throw httpError(404, 'No hospitals found within 12 km of this location.');
 
   const [{ ranked, budgetRelaxed }, address] = await Promise.all([
     dispatch.rankHospitals({ hospitals, from: [lat, lng], need: specialty, priority, maxPrice }),
     routing.reverseGeocode(lat, lng),
   ]);
+  if (!ranked.length) throw httpError(404, 'No hospitals could be ranked for this location.');
+  if (trip && MOVING.includes(trip.phase)) throw httpError(409, 'A trip was just started.');
 
-  if (emergency && emergency.phase !== 'arrived') throw httpError(409, 'Another emergency was just created.');
-
-  emergency = {
-    id: 'EMG-' + String(1000 + ++emSeq),
+  const top = hospitalById(ranked[0].id);
+  trip = {
+    id: 'TRIP-' + String(1000 + ++tripSeq),
+    phase: 'planning',
     type,
     priority,
     specialty,
-    lat,
-    lng,
     maxPrice,
-    address: address || `Lat ${lat.toFixed(4)}, Lng ${lng.toFixed(4)}`,
-    reportedAt: new Date().toISOString(),
-    phase: 'dispatched',
-    ambulanceId: amb.id,
-    ambulanceName: amb.name,
+    onBoard,
+    patient: { lat, lng, address: address || `Lat ${lat.toFixed(4)}, Lng ${lng.toFixed(4)}` },
     ranked,
-    hospital: ranked[0],
+    hospital: top,
+    suggestedId: top.id,
+    manual: false,
     budgetRelaxed,
+    startedAt: Date.now(),
+    reroutes: 0,
+    hospitalChanges: 0,
+    distanceM: 0,
+    clockSec: 0,
   };
-  requests.unshift(emergency);
-  requests = requests.slice(0, 50);
-
-  active = amb;
-  amb.status = 'Dispatched';
-  addEvent('info', `${emergency.id}: ${amb.name} dispatched (${priority} ${type} case).`);
-  addEvent(
-    'info',
-    `Best hospital: ${ranked[0].name} (score ${ranked[0].score}). ${ranked[0].why}`
-  );
-  if (budgetRelaxed) addEvent('warn', 'No hospital fits the budget, so all hospitals were considered.');
-
-  await startLeg('pickup', [lat, lng]);
-  emergency.phase = 'to_patient';
-  amb.status = 'En route to patient';
+  leg = null;
+  addEvent('info', `Suggested hospital: ${top.name}. ${ranked[0].why}`);
+  if (budgetRelaxed) addEvent('warn', 'No hospital fits the budget, so all hospitals are shown.');
   dirty = true;
-  return pubEm(emergency);
+  return pubTrip(trip);
+}
+
+async function startTrip() {
+  if (!trip || trip.phase !== 'planning') throw httpError(409, 'Plan a trip first (choose the patient and a hospital).');
+  trip.startedAt = Date.now();
+  if (trip.onBoard) {
+    trip.phase = 'to_hospital';
+    addEvent('info', `Driving to ${trip.hospital.name}.`);
+    await startLeg('hospital', [trip.hospital.lat, trip.hospital.lng]);
+  } else {
+    trip.phase = 'to_patient';
+    addEvent('info', 'Heading to the patient.');
+    await startLeg('pickup', [trip.patient.lat, trip.patient.lng]);
+  }
+  dirty = true;
+  return pubTrip(trip);
+}
+
+// The driver chooses a hospital (before or during the trip)
+async function selectHospital(id) {
+  if (!trip || !['planning', 'to_patient', 'at_patient', 'to_hospital'].includes(trip.phase)) {
+    throw httpError(409, 'There is no trip to change the hospital for.');
+  }
+  const h = hospitalById(id) || (trip.hospital && trip.hospital.id === id ? trip.hospital : null);
+  if (!h) throw httpError(404, 'That hospital was not found.');
+  if (trip.hospital && trip.hospital.id === id) return pubTrip(trip);
+
+  trip.hospital = h;
+  trip.manual = id !== trip.suggestedId;
+  if (trip.phase !== 'planning') trip.hospitalChanges++;
+  addEvent('info', `Hospital changed to ${h.name}${trip.manual ? ' (driver choice)' : ''}.`);
+  if (trip.phase === 'to_hospital') {
+    leg = null;
+    await startLeg('hospital', [h.lat, h.lng]);
+  }
+  dirty = true;
+  return pubTrip(trip);
+}
+
+async function markPickedUp() {
+  if (!trip || !['to_patient', 'at_patient'].includes(trip.phase)) {
+    throw httpError(409, 'The ambulance is not on its way to a patient.');
+  }
+  if (mode === 'demo') setPos([trip.patient.lat, trip.patient.lng]);
+  trip.phase = 'to_hospital';
+  trip.onBoard = true;
+  leg = null;
+  addEvent('success', `Patient on board. Heading to ${trip.hospital.name}.`);
+  await startLeg('hospital', [trip.hospital.lat, trip.hospital.lng]);
+  dirty = true;
+  return pubTrip(trip);
+}
+
+function markArrived() {
+  if (!trip || trip.phase !== 'to_hospital') throw httpError(409, 'The patient is not on board yet.');
+  if (mode === 'demo') setPos([trip.hospital.lat, trip.hospital.lng]);
+  leg = null;
+  finishTrip('arrived');
+  addEvent('success', `Reached ${trip.hospital.name}. Patient handed over.`);
+  dirty = true;
+  return pubTrip(trip);
+}
+
+function cancelTrip() {
+  if (!trip) throw httpError(409, 'There is no trip to end.');
+  if (trip.phase !== 'arrived' && trip.phase !== 'cancelled') {
+    finishTrip('cancelled');
+    addEvent('info', 'Trip ended.');
+  }
+  trip = null;
+  leg = null;
+  dirty = true;
+}
+
+// A GPS fix from the driver's device (sent over WebSocket or POST /api/gps)
+function updateGps(fix) {
+  const { lat, lng } = fix || {};
+  checkLatLng(lat, lng);
+  if (mode !== 'live') return { ignored: true };
+  const accuracy = Number(fix.accuracy);
+  amb.accuracy = Number.isFinite(accuracy) ? Math.round(accuracy) : null;
+  amb.speedKmh = fix.speed != null && Number.isFinite(Number(fix.speed)) ? Number(fix.speed) * 3.6 : null;
+  amb.hasFix = true;
+  amb.gpsAt = Date.now();
+  setPos([lat, lng]);
+
+  if (leg && trip) {
+    const r = activeRoute();
+    const snap = geo.snapToPolyline(r.coords, r.cum, amb.pos, leg.idx || 0);
+    if (snap.dist <= Math.max(OFF_ROUTE_M, amb.accuracy || 0)) {
+      leg.travelled = snap.travelled;
+      leg.idx = snap.idx;
+      leg.offSince = 0;
+    } else {
+      // Off the route: if it lasts a few seconds, calculate a new route from here
+      if (!leg.offSince) leg.offSince = Date.now();
+      if (Date.now() - leg.offSince > 4000 && !rerouting) checkReroute(true);
+    }
+    checkArrival();
+  }
+  maybeReloadHospitals();
+  return { ok: true };
+}
+
+async function setMode(value) {
+  if (!['demo', 'live'].includes(value)) throw httpError(400, "Mode must be 'demo' or 'live'.");
+  if (value === mode) return;
+  mode = value;
+  if (mode === 'live') {
+    amb.hasFix = false;
+    amb.gpsAt = 0;
+    addEvent('info', 'Live GPS mode: using your real location.');
+  } else {
+    addEvent('info', 'Demo mode: the ambulance moves on its own.');
+  }
+  dirty = true;
+}
+
+// Demo mode: drag the ambulance somewhere else (only when no trip is moving)
+async function setAmbulancePosition(lat, lng) {
+  checkLatLng(lat, lng);
+  if (trip && MOVING.includes(trip.phase)) throw httpError(409, 'End the current trip before moving the ambulance.');
+  setPos([lat, lng]);
+  amb.hasFix = true;
+  maybeReloadHospitals();
+  dirty = true;
 }
 
 // Puts a heavy traffic jam ahead of the ambulance on its current route
 async function addJam() {
-  if (!leg || !active) throw httpError(409, 'Start an emergency first, then add a traffic jam.');
+  if (!leg || !trip) throw httpError(409, 'Start a trip first, then add a traffic jam.');
   const r = activeRoute();
   const remaining = r.total - leg.travelled;
   if (remaining < 400) throw httpError(409, 'The ambulance is too close to its destination for a jam.');
@@ -450,42 +740,51 @@ function setSpeed(value) {
   dirty = true;
 }
 
-function reset() {
-  clearTimeout(pickupTimer);
-  if (emergency && emergency.phase !== 'arrived') emergency.phase = 'cancelled';
-  emergency = null;
-  active = null;
-  leg = null;
-  ambulances = freshFleet();
-  traffic.clearJams();
-  addEvent('info', 'Simulation reset.');
+function setAutoTraffic(on) {
+  autoTraffic = !!on;
+  addEvent('info', `Random traffic ${autoTraffic ? 'on' : 'off'}.`);
 }
 
-function validateLocation(lat, lng) {
-  if (typeof lat !== 'number' || typeof lng !== 'number' || Number.isNaN(lat) || Number.isNaN(lng)) {
-    throw httpError(400, 'lat and lng must be numbers.');
+function reset() {
+  if (trip && MOVING.includes(trip.phase)) finishTrip('cancelled');
+  trip = null;
+  leg = null;
+  traffic.clearJams();
+  if (mode === 'demo') {
+    amb.pos = [...DEFAULT_POS];
+    amb.speedKmh = 0;
   }
-  if (lat < BOUNDS.latMin || lat > BOUNDS.latMax || lng < BOUNDS.lngMin || lng > BOUNDS.lngMax) {
-    throw httpError(400, 'Please pick a location inside Bengaluru.');
-  }
+  addEvent('info', 'Reset.');
 }
 
 function start() {
+  loadHospitals(amb.pos[0], amb.pos[1]).catch((e) => console.warn('[hospitals] first load failed:', e.message));
   setInterval(tick, TICK_MS);
   setInterval(() => checkReroute(false), REROUTE_CHECK_MS);
+  setInterval(() => reRank(), RERANK_MS);
+  setInterval(randomTraffic, TRAFFIC_MS);
 }
 
 module.exports = {
   start,
   onUpdate: (fn) => listeners.push(fn),
   fullSnapshot,
-  createEmergency,
+  planTrip,
+  startTrip,
+  selectHospital,
+  markPickedUp,
+  markArrived,
+  cancelTrip,
+  updateGps,
+  setMode,
+  setAmbulancePosition,
   addJam,
   clearJams,
   setSpeed,
+  setAutoTraffic,
   reset,
-  validateLocation,
-  hospitals,
-  getAmbulances: () => ambulances,
-  getRequests: () => requests.map(pubEm),
+  getHospitals: () => hospitals,
+  getTrips: () => history,
+  checkReroute,
+  reRank,
 };

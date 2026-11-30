@@ -1,162 +1,214 @@
-// Everything that happens on the Leaflet map.
+// Everything drawn on the map (Leaflet + OpenStreetMap tiles).
 const MapView = (() => {
-  let map, zoneLayer, routeLayer, hospitalLayer, ambLayer, pinLayer;
-  const ambMarkers = {};
-  const hospMarkers = {};
+  let map;
+  let hospLayer, routeLayer, zoneLayer;
   let patientMarker = null;
-  let pickerMarker = null;
-  let lastFitLeg = null;
+  let ambMarker = null;
+  let follow = true;
+  let pickCb = null;
+  let canSelect = false;
+  let cb = {};
+  const hospMarkers = new Map();
+  let hospSig = '';
 
-  const mkIcon = (cls, html, size) =>
-    L.divIcon({ className: cls, html, iconSize: size, iconAnchor: [size[0] / 2, size[1] / 2] });
+  const esc = (s) =>
+    String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-  const ZONE_COLOR = { heavy: '#ef4444', moderate: '#f59e0b', free: '#22c55e' };
-  const ZONE_TEXT = { heavy: 'Heavy traffic', moderate: 'Moderate traffic', free: 'Free flow' };
-
-  function init(onPick) {
-    map = L.map('map', { zoomControl: false }).setView([12.9716, 77.5946], 12);
+  function init(callbacks) {
+    cb = callbacks;
+    map = L.map('map', { zoomControl: false }).setView([12.9716, 77.5946], 13);
     L.control.zoom({ position: 'bottomleft' }).addTo(map);
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
-      attribution: '&copy; OpenStreetMap contributors',
+      attribution: '© OpenStreetMap contributors',
     }).addTo(map);
     zoneLayer = L.layerGroup().addTo(map);
     routeLayer = L.layerGroup().addTo(map);
-    hospitalLayer = L.layerGroup().addTo(map);
-    pinLayer = L.layerGroup().addTo(map);
-    ambLayer = L.layerGroup().addTo(map);
-    map.on('click', (e) => onPick && onPick(e.latlng));
+    hospLayer = L.layerGroup().addTo(map);
+
+    map.on('click', (e) => {
+      if (!pickCb) return;
+      const fn = pickCb;
+      pickCb = null;
+      document.getElementById('map').classList.remove('picking');
+      fn({ lat: e.latlng.lat, lng: e.latlng.lng });
+    });
+    // If the driver drags the map, stop following the ambulance
+    map.on('dragstart', () => setFollow(false));
     map.on('zoomstart', () => document.body.classList.add('zooming'));
     map.on('zoomend', () => document.body.classList.remove('zooming'));
-  }
-
-  function setHospitals(hospitals, ranked, chosenId) {
-    hospitalLayer.clearLayers();
-    const byId = {};
-    (ranked || []).forEach((r) => (byId[r.id] = r));
-    hospitals.forEach((h) => {
-      const chosen = h.id === chosenId;
-      const size = chosen ? [38, 38] : [28, 28];
-      const m = L.marker([h.lat, h.lng], {
-        icon: mkIcon('hosp-icon' + (chosen ? ' chosen' : ''), '<div class="hosp-body">H</div>', size),
-        zIndexOffset: chosen ? 500 : 0,
-      }).addTo(hospitalLayer);
-      m.bindPopup(
-        `<b>${h.name}</b><br>${h.area}<br>` +
-          `Specialties: ${h.specialties.join(', ')}<br>` +
-          `Est. ₹${h.price.toLocaleString('en-IN')} · ${h.beds} beds · ${h.icu ? 'ICU' : 'no ICU'}`
-      );
-      if (chosen) {
-        const r = byId[h.id];
-        const km = r ? ` (${(r.distance / 1000).toFixed(1)} km)` : '';
-        m.bindTooltip(`${h.name}${km}`, { permanent: true, direction: 'top', offset: [0, -22], className: 'hosp-tip' });
-      }
-      hospMarkers[h.id] = m;
-    });
-  }
-
-  function setAmbulances(list, activeId) {
-    list.forEach((a) => {
-      const isActive = a.id === activeId;
-      let m = ambMarkers[a.id];
-      const size = isActive ? [42, 42] : [28, 28];
-      if (!m) {
-        m = L.marker(a.pos, {
-          icon: mkIcon('amb-icon' + (isActive ? ' active' : ''), '<div class="amb-body">🚑</div>', size),
-        }).addTo(ambLayer);
-        m.bindPopup(`<b>${a.name}</b><br>${a.type} · ${a.status}`);
-        m._active = isActive;
-        ambMarkers[a.id] = m;
-      } else if (m._active !== isActive) {
-        m.setIcon(mkIcon('amb-icon' + (isActive ? ' active' : ''), '<div class="amb-body">🚑</div>', size));
-        m._active = isActive;
-      }
-      m.setLatLng(a.pos);
-      m.setZIndexOffset(isActive ? 1000 : 0);
-      if (isActive && !m._tip) {
-        m.bindTooltip('ETA …', { permanent: true, direction: 'right', offset: [22, 0], className: 'eta-tip' });
-        m._tip = true;
-      } else if (!isActive && m._tip) {
-        m.unbindTooltip();
-        m._tip = false;
+    map.on('popupopen', (e) => {
+      const btn = e.popup.getElement().querySelector('.go-hosp');
+      if (btn) {
+        btn.addEventListener('click', () => {
+          map.closePopup();
+          cb.onSelectHospital(btn.dataset.id);
+        });
       }
     });
   }
 
-  function moveAmbulance(id, pos, etaText) {
-    const m = ambMarkers[id];
-    if (!m) return;
-    m.setLatLng(pos);
-    if (m._tip && etaText) m.setTooltipContent(etaText);
+  function setFollow(on) {
+    if (follow === on) return;
+    follow = on;
+    if (cb.onFollowChange) cb.onFollowChange(on);
   }
 
-  function setEmergency(em) {
-    if (patientMarker) {
-      pinLayer.removeLayer(patientMarker);
+  // ---------- hospitals ----------
+  function hospIcon(h, state) {
+    const big = state === 'chosen' || state === 'suggested';
+    const size = big ? 38 : h.kind === 'clinic' ? 20 : 26;
+    const mark = state === 'suggested' ? '★' : h.kind === 'clinic' ? '+' : 'H';
+    return L.divIcon({
+      className: `hosp-icon ${state} ${h.kind === 'clinic' ? 'clinic' : ''}`,
+      html: `<div class="hosp-body">${mark}</div>`,
+      iconSize: [size, size],
+      iconAnchor: [size / 2, size / 2],
+    });
+  }
+
+  function popupHtml(h) {
+    const rows = [];
+    rows.push(h.kind === 'clinic' ? 'Clinic / nursing home' : 'Hospital');
+    if (h.specialties && h.specialties.length) rows.push('Specialties: ' + h.specialties.map(esc).join(', '));
+    rows.push(h.icu === true ? 'ICU: available' : h.icu === false ? 'ICU: no' : 'ICU: not listed');
+    rows.push(h.beds != null ? `Beds free: ${h.beds}` : 'Beds: not available');
+    rows.push(h.price != null ? `Est. cost: ₹${h.price.toLocaleString('en-IN')}` : 'Cost: not available');
+    if (h.phone) rows.push('Phone: ' + esc(h.phone));
+    const action = canSelect
+      ? `<button class="btn primary small go-hosp" data-id="${esc(h.id)}">Go to this hospital</button>`
+      : '<small>Plan a trip to choose this hospital.</small>';
+    return `<b>${esc(h.name)}</b><br><small>${esc(h.area || '')}</small><div class="pop-rows">${rows.join('<br>')}</div>${action}`;
+  }
+
+  // state = { chosenId, suggestedId, canSelect }
+  function setHospitals(list, state) {
+    canSelect = !!state.canSelect;
+    const sig = list.map((h) => h.id).join('|');
+    if (sig !== hospSig) {
+      hospLayer.clearLayers();
+      hospMarkers.clear();
+      list.forEach((h) => {
+        const m = L.marker([h.lat, h.lng], { icon: hospIcon(h, '') });
+        m._h = h;
+        m._s = '';
+        m.bindPopup(() => popupHtml(h), { minWidth: 210 });
+        m.bindTooltip(esc(h.name), { direction: 'top', offset: [0, -10], className: 'hosp-tip' });
+        hospMarkers.set(h.id, m);
+        hospLayer.addLayer(m);
+      });
+      hospSig = sig;
+    }
+    hospMarkers.forEach((m, id) => {
+      const s = id === state.chosenId ? 'chosen' : id === state.suggestedId ? 'suggested' : '';
+      if (m._s !== s) {
+        m._s = s;
+        m.setIcon(hospIcon(m._h, s));
+        m.setZIndexOffset(s ? 1000 : 0);
+      }
+    });
+  }
+
+  // ---------- patient, ambulance ----------
+  function setPatient(pos) {
+    if (!pos) {
+      if (patientMarker) map.removeLayer(patientMarker);
       patientMarker = null;
+      return;
     }
-    if (em && (em.phase === 'dispatched' || em.phase === 'to_patient')) {
-      patientMarker = L.marker([em.lat, em.lng], {
-        icon: mkIcon('pin-icon', '<div class="pin-body">📍</div>', [30, 30]),
-      }).addTo(pinLayer);
-    }
-  }
-
-  function setPicker(latlng) {
-    if (pickerMarker) {
-      pinLayer.removeLayer(pickerMarker);
-      pickerMarker = null;
-    }
-    if (latlng) {
-      pickerMarker = L.marker([latlng.lat, latlng.lng], {
-        icon: mkIcon('pin-icon picker', '<div class="pin-body">📍</div>', [30, 30]),
-      }).addTo(pinLayer);
-      map.panTo([latlng.lat, latlng.lng]);
+    const ll = [pos.lat != null ? pos.lat : pos[0], pos.lng != null ? pos.lng : pos[1]];
+    if (!patientMarker) {
+      patientMarker = L.marker(ll, {
+        icon: L.divIcon({ className: 'pin-icon', html: '<div class="pin-body">📍</div>', iconSize: [30, 30], iconAnchor: [15, 30] }),
+        zIndexOffset: 900,
+      }).addTo(map);
+      patientMarker.bindTooltip('Patient', { direction: 'top', offset: [0, -28], className: 'hosp-tip' });
+    } else {
+      patientMarker.setLatLng(ll);
     }
   }
 
+  function setAmbulance(pos, tip) {
+    if (!pos) {
+      if (ambMarker) map.removeLayer(ambMarker);
+      ambMarker = null;
+      return;
+    }
+    if (!ambMarker) {
+      ambMarker = L.marker(pos, {
+        icon: L.divIcon({ className: 'amb-icon', html: '<div class="amb-body">🚑</div>', iconSize: [44, 44], iconAnchor: [22, 22] }),
+        zIndexOffset: 2000,
+      }).addTo(map);
+      ambMarker.bindTooltip('', { permanent: true, direction: 'top', offset: [0, -22], className: 'eta-tip' });
+    }
+    ambMarker.setLatLng(pos);
+    const t = ambMarker.getTooltip();
+    if (tip) {
+      t.setContent(tip);
+      if (!ambMarker.isTooltipOpen()) ambMarker.openTooltip();
+    } else {
+      ambMarker.closeTooltip();
+    }
+    if (follow && cb.isDriving && cb.isDriving()) map.setView(pos, map.getZoom(), { animate: false });
+  }
+
+  // ---------- routes + traffic ----------
+  const mid = (coords) => coords[Math.floor(coords.length / 2)];
+
+  function setRoutes(routes, activeId) {
+    routeLayer.clearLayers();
+    if (!routes || !routes.length) return;
+    const active = routes.find((r) => r.id === activeId);
+    routes
+      .filter((r) => r !== active)
+      .forEach((r) => {
+        L.polyline(r.coords, { color: '#64748b', weight: 6, opacity: 0.55, dashArray: '2 10', lineCap: 'round', interactive: false }).addTo(routeLayer);
+        L.marker(mid(r.coords), {
+          interactive: false,
+          icon: L.divIcon({ className: 'alt-eta', html: `<div>${Math.max(1, Math.round(r.eta / 60))} min</div>`, iconSize: [60, 22], iconAnchor: [30, 11] }),
+        }).addTo(routeLayer);
+      });
+    if (active) {
+      L.polyline(active.coords, { color: '#fff', weight: 11, opacity: 0.95, interactive: false }).addTo(routeLayer);
+      L.polyline(active.coords, { color: '#2563eb', weight: 6, opacity: 1, interactive: false }).addTo(routeLayer);
+    }
+  }
+
+  function fitRoute(routes, activeId) {
+    const r = (routes || []).find((x) => x.id === activeId);
+    if (!r) return;
+    map.fitBounds(L.latLngBounds(r.coords), { paddingTopLeft: [240, 120], paddingBottomRight: [400, 130], maxZoom: 16 });
+  }
+
+  const ZONE_COLOR = { heavy: '#ef4444', moderate: '#f59e0b', free: '#22c55e' };
   function setZones(zones) {
     zoneLayer.clearLayers();
-    zones.forEach((z) => {
+    (zones || []).forEach((z) => {
       const color = ZONE_COLOR[z.level] || '#f59e0b';
-      L.circle([z.lat, z.lng], { radius: z.radius, color, fillColor: color, fillOpacity: 0.22, weight: 2 })
-        .bindTooltip(`${ZONE_TEXT[z.level]} (x${z.multiplier} slower)`)
-        .addTo(zoneLayer);
+      L.circle([z.lat, z.lng], {
+        radius: z.radius,
+        color,
+        weight: 1,
+        fillColor: color,
+        fillOpacity: z.kind === 'ambient' ? 0.1 : 0.25,
+        interactive: false,
+      }).addTo(zoneLayer);
     });
   }
 
-  function setRoutes(leg, ambPos) {
-    routeLayer.clearLayers();
-    if (!leg) return;
-    // other options first (grey), chosen route on top (blue with white outline)
-    leg.routes
-      .filter((r) => r.id !== leg.activeId)
-      .forEach((r) => L.polyline(r.coords, { color: '#94a3b8', weight: 5, opacity: 0.85, dashArray: '2 9', lineCap: 'round' }).addTo(routeLayer));
-    const act = leg.routes.find((r) => r.id === leg.activeId);
-    if (act) {
-      L.polyline(act.coords, { color: '#fff', weight: 11, opacity: 1 }).addTo(routeLayer);
-      L.polyline(act.coords, { color: '#2563eb', weight: 7, opacity: 1, lineCap: 'round', lineJoin: 'round' }).addTo(routeLayer);
-    }
-    if (leg.id !== lastFitLeg && ambPos) {
-      lastFitLeg = leg.id;
-      map.fitBounds(L.latLngBounds([ambPos, leg.target]), {
-        paddingTopLeft: [260, 130],
-        paddingBottomRight: [420, 130],
-        maxZoom: 15,
-      });
-    }
+  // ---------- picking a spot ----------
+  function pickOnce(fn) {
+    pickCb = fn;
+    document.getElementById('map').classList.add('picking');
+  }
+  function cancelPick() {
+    pickCb = null;
+    document.getElementById('map').classList.remove('picking');
   }
 
-  function showHospital(id) {
-    const m = hospMarkers[id];
-    if (!m) return;
-    map.flyTo(m.getLatLng(), 15, { duration: 0.8 });
-    m.openPopup();
+  function center(pos, zoom) {
+    map.setView(pos, zoom || map.getZoom(), { animate: true });
   }
 
-  function randomPoint() {
-    return { lat: 12.9 + Math.random() * 0.12, lng: 77.55 + Math.random() * 0.13 };
-  }
-
-  return { init, setHospitals, setAmbulances, moveAmbulance, setEmergency, setPicker, setZones, setRoutes, showHospital, randomPoint };
+  return { init, setHospitals, setPatient, setAmbulance, setRoutes, fitRoute, setZones, pickOnce, cancelPick, center, setFollow, get following() { return follow; } };
 })();

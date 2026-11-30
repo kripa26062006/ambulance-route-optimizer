@@ -3,136 +3,186 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Ambulance Route Optimizer</title>
+  <title>Ambulance Route Optimizer - Driver Console</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
   <div id="map"></div>
+  <button id="btnRecenter" class="btn light recenter" hidden>◎ Recenter</button>
 
   <!-- Top bar -->
   <header class="topbar">
     <div class="brand glass">
-      <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
-        <circle cx="17" cy="17" r="16" fill="#ef4444"/>
-        <rect x="14" y="7" width="6" height="20" rx="1.5" fill="#fff"/>
-        <rect x="7" y="14" width="20" height="6" rx="1.5" fill="#fff"/>
-      </svg>
-      <div class="brand-text"><b>Ambulance</b><span>Route Optimizer</span></div>
+      <span class="brand-ico">🚑</span>
+      <div class="brand-text"><b>Ambulance Route Optimizer</b><span>Driver Console</span></div>
     </div>
-
-    <div class="search glass">
-      <span class="search-ico">🔍</span>
-      <input id="search" type="text" placeholder="Search for hospitals..." autocomplete="off">
-      <div id="search-results" class="search-results" hidden></div>
-    </div>
-
     <div class="spacer"></div>
-
-    <div class="status glass">
-      <span id="live-dot" class="dot off"></span>
-      <span id="live-text">Connecting…</span>
-      <span class="sep"></span>
-      <span id="clock"></span>
+    <div class="seg glass" id="modeSeg">
+      <button data-mode="live">📡 Live GPS</button>
+      <button data-mode="demo">🎬 Demo</button>
     </div>
-    <div class="avatar">K</div>
+    <div class="status glass" id="gpsStatus">…</div>
+    <div class="status glass"><span class="dot off" id="connDot"></span><span id="connText">Connecting…</span></div>
   </header>
 
-  <!-- Left navigation -->
+  <!-- Left menu -->
   <nav class="sidebar glass">
-    <button class="nav active" data-view="map"><span>📍</span>Live Map</button>
-    <button class="nav" data-view="requests"><span>🔔</span>Emergency Requests</button>
-    <button class="nav" data-view="fleet"><span>🚑</span>Fleet Overview</button>
+    <button class="nav active" data-view="map"><span>🗺️</span>Live Map</button>
     <button class="nav" data-view="hospitals"><span>🏥</span>Hospitals</button>
-    <button class="nav" data-view="analytics"><span>📊</span>Analytics</button>
-    <button class="nav" data-view="settings"><span>⚙️</span>Settings</button>
+    <button class="nav" data-view="history"><span>🕘</span>Trip History</button>
   </nav>
 
-  <!-- Demo controls -->
-  <div class="toolbar" id="toolbar">
-    <button class="btn warn" id="btn-jam">🚦 Simulate traffic jam</button>
-    <button class="btn light" id="btn-clear">Clear jams</button>
+  <!-- Demo controls (only in Demo mode) -->
+  <div class="toolbar" id="demoBar">
+    <button class="btn warn" id="btnJam">🚧 Simulate traffic jam</button>
+    <button class="btn light" id="btnClear">Clear jams</button>
     <label class="speed glass">Speed
-      <select id="speed">
-        <option value="1">1x</option>
-        <option value="5">5x</option>
-        <option value="10" selected>10x</option>
-        <option value="20">20x</option>
-        <option value="40">40x</option>
+      <select id="speedSel">
+        <option value="5">5×</option><option value="10">10×</option><option value="20">20×</option><option value="40">40×</option>
       </select>
     </label>
-    <button class="btn light" id="btn-reset">↺ Reset</button>
+    <label class="speed glass"><input type="checkbox" id="autoTraffic"> Random traffic</label>
+    <button class="btn light" id="btnMoveAmb">📍 Move ambulance</button>
+    <button class="btn light" id="btnReset">↺ Reset</button>
   </div>
 
-  <!-- Pages other than the live map -->
-  <section class="view card" id="view" hidden>
-    <h2 id="view-title"></h2>
-    <div id="view-body"></div>
-  </section>
-
-  <!-- Right panel -->
+  <!-- Right panel: everything the driver needs -->
   <aside class="panel" id="panel">
-    <section class="card" id="card-new">
-      <div class="card-head"><b>🚨 New Emergency</b></div>
-      <form id="form">
-        <label>Emergency type
-          <select id="f-type">
-            <option value="cardiac">🫀 Cardiac (heart)</option>
-            <option value="accident">🚗 Accident / Trauma</option>
-            <option value="stroke">🧠 Stroke / Neuro</option>
-            <option value="pregnancy">🤰 Pregnancy / Maternity</option>
-            <option value="child">🧒 Child emergency</option>
-            <option value="burns">🔥 Burns</option>
-            <option value="breathing">🫁 Breathing difficulty</option>
-            <option value="other">🩺 Other medical</option>
-          </select>
-        </label>
+    <section class="card" id="ambCard">
+      <div class="amb-row">
+        <div class="amb-big">🚑</div>
+        <div>
+          <b>Ambulance A-127</b>
+          <div class="st" id="ambStatus">Available</div>
+          <small class="muted" id="ambSub"></small>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 1: new emergency -->
+    <section class="card" id="planCard">
+      <div class="card-head"><b>🚨 New emergency</b></div>
+      <div class="step-label">1. Where is the patient?</div>
+      <div class="loc-btns">
+        <button class="btn light small" id="btnMyLoc" type="button">📍 Use my location</button>
+        <button class="btn light small" id="btnPick" type="button">🗺️ Pick on map</button>
+        <button class="btn light small" id="btnOnBoard" type="button">🧑‍⚕️ Patient on board</button>
+      </div>
+      <div class="loc" id="locText">No location chosen yet</div>
+      <div class="step-label">2. What happened?</div>
+      <form id="planForm">
         <div class="two">
-          <label>Priority
-            <select id="f-priority">
-              <option value="critical">High (critical)</option>
-              <option value="serious" selected>Medium (serious)</option>
-              <option value="minor">Low (minor)</option>
-            </select>
-          </label>
-          <label>Specialty
-            <select id="f-specialty">
-              <option value="auto">Auto (from type)</option>
-              <option value="cardiac">Cardiac</option>
-              <option value="trauma">Trauma</option>
-              <option value="neuro">Neuro</option>
-              <option value="maternity">Maternity</option>
-              <option value="pediatric">Pediatric</option>
+          <label>Emergency type
+            <select id="fType">
+              <option value="cardiac">Heart attack / chest pain</option>
+              <option value="accident">Accident / injury</option>
+              <option value="stroke">Stroke</option>
+              <option value="breathing">Breathing problem</option>
+              <option value="pregnancy">Pregnancy / delivery</option>
+              <option value="child">Child emergency</option>
               <option value="burns">Burns</option>
-              <option value="general">General</option>
+              <option value="other">Other</option>
+            </select>
+          </label>
+          <label>Priority
+            <select id="fPriority">
+              <option value="critical">Critical</option>
+              <option value="serious" selected>Serious</option>
+              <option value="minor">Minor</option>
             </select>
           </label>
         </div>
-        <label>Max hospital budget (₹, optional)
-          <input id="f-price" type="number" min="0" step="500" placeholder="e.g. 10000">
+        <label>Budget limit in ₹ (optional)
+          <input id="fBudget" type="number" min="0" step="1000" placeholder="No limit">
         </label>
-        <div class="loc">
-          <span id="f-loc">📍 Click the map to set the patient's location</span>
-          <button type="button" class="btn light small" id="f-random">Random</button>
-        </div>
-        <button type="submit" class="btn primary" id="f-submit" disabled>Dispatch ambulance</button>
+        <button class="btn primary" id="btnFind" type="submit" disabled>Find hospitals</button>
       </form>
     </section>
 
-    <section class="card" id="card-emergency" hidden></section>
-    <section class="card" id="card-ambulance" hidden></section>
-    <section class="card" id="card-routes" hidden></section>
-    <section class="card" id="card-hospitals" hidden></section>
-    <section class="card" id="card-log" hidden></section>
+    <!-- Step 2: choose hospital and start -->
+    <section class="card" id="startCard" hidden>
+      <div class="card-head"><b>🏥 Choose hospital</b><span class="tag id" id="tripId"></span></div>
+      <div class="sum-box" id="startSummary"></div>
+      <button class="btn primary go" id="btnStart">▶ Start navigation</button>
+      <button class="btn light wide" id="btnReplan">← Change patient / emergency</button>
+    </section>
+
+    <!-- Step 3: driving -->
+    <section class="card" id="navCard" hidden>
+      <div class="turn">
+        <div class="turn-ico" id="turnIco">↑</div>
+        <div>
+          <div class="turn-dist" id="turnDist">-</div>
+          <div class="turn-text" id="turnText">-</div>
+        </div>
+      </div>
+      <div class="progress"><i id="progBar"></i></div>
+      <div class="stats">
+        <div><span id="stEta">-</span><small id="stEtaLbl">ETA</small></div>
+        <div><span id="stDist">-</span><small>Distance left</small></div>
+        <div><span id="stArr">-</span><small>Arrival</small></div>
+        <div><span id="stHosp">-</span><small>To hospital</small></div>
+      </div>
+      <div class="suggest" id="suggest" hidden></div>
+      <div class="actions">
+        <button class="btn primary" id="btnPickup">🧑‍⚕️ Patient on board</button>
+        <button class="btn primary green" id="btnArrive">🏁 Reached hospital</button>
+        <button class="btn light" id="btnChange">🏥 Change hospital</button>
+        <button class="btn light danger" id="btnEnd">✕ End trip</button>
+      </div>
+    </section>
+
+    <!-- Trip finished -->
+    <section class="card" id="doneCard" hidden>
+      <div class="card-head"><b>✅ Patient handed over</b></div>
+      <div class="sum-box" id="doneSummary"></div>
+      <button class="btn primary" id="btnNew">+ New emergency</button>
+    </section>
+
+    <section class="card" id="routesCard" hidden>
+      <div class="card-head"><b>🛣️ Route options</b><small>switches automatically</small></div>
+      <div id="routeList"></div>
+    </section>
+
+    <section class="card" id="hospCard" hidden>
+      <div class="card-head"><b>🏥 Hospitals</b><small id="hospCount"></small></div>
+      <div class="note" id="hospNote"></div>
+      <div id="hospList"></div>
+    </section>
+
+    <section class="card" id="logCard">
+      <div class="card-head"><b>📋 Activity</b></div>
+      <div id="logList"></div>
+    </section>
   </aside>
 
-  <!-- Route comparison bar -->
-  <div class="bottombar glass" id="bottombar" hidden></div>
+  <!-- Bottom bar: route times -->
+  <div class="bottombar glass" id="bottomBar" hidden>
+    <div id="tiles" class="tiles"></div>
+    <div class="legend">
+      <span><i style="background:#22c55e"></i>Free</span>
+      <span><i style="background:#f59e0b"></i>Moderate</span>
+      <span><i style="background:#ef4444"></i>Heavy</span>
+    </div>
+  </div>
+
+  <!-- Other pages -->
+  <section class="view glass" id="viewHospitals" hidden>
+    <h2>🏥 All hospitals nearby</h2>
+    <div class="note" id="hospPageNote"></div>
+    <div id="hospTable"></div>
+  </section>
+  <section class="view glass" id="viewHistory" hidden>
+    <h2>🕘 Trip history</h2>
+    <div id="historyBody"></div>
+  </section>
 
   <div id="toasts"></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="js/api.js"></script>
+  <script src="js/gps.js"></script>
   <script src="js/map.js"></script>
   <script src="js/ui.js"></script>
   <script src="js/app.js"></script>

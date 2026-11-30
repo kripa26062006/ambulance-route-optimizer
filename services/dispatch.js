@@ -1,81 +1,116 @@
-// Dispatch logic: which ambulance to send and which hospital to go to.
-const geo = require('./geo');
+// Hospital ranking. Ranks EVERY hospital for an emergency; the driver is free to
+// pick any of them (the top one is only a suggestion).
+//
+// Lower score = better:
+//   score = ETA in minutes
+//         + 20 if the hospital lists specialties but not the one needed (+6 if it lists none)
+//         + 12 if the patient is critical and the hospital has no ICU (+4 if unknown)
+//         + 5  if the patient is critical and it is a small clinic
+//         + 10 if OpenStreetMap says it has no emergency department
+//         + 3 if beds are nearly full, +100 if no beds
+//         + small price weight (only when the price is known)
 const routing = require('../routes/routing');
-const traffic = require('./traffic');
 
-const PRICE_WORD = (p) => `₹${p.toLocaleString('en-IN')}`;
+const rupee = (p) => `₹${p.toLocaleString('en-IN')}`;
 
-// Nearest free ambulance (straight-line distance)
-function pickAmbulance(ambulances, pos) {
-  const free = ambulances.filter((a) => a.status === 'Available');
-  free.sort((a, b) => geo.haversine(a.pos, pos) - geo.haversine(b.pos, pos));
-  return free[0] || null;
+function scoreOf(h, etaSec, need, priority) {
+  let s = etaSec / 60;
+  if (need !== 'general') {
+    if (h.specialties && h.specialties.length) {
+      if (!h.specialties.includes(need)) s += 20;
+    } else {
+      s += 6;
+    }
+  }
+  if (priority === 'critical') {
+    if (h.icu === false) s += 12;
+    else if (h.icu == null) s += 4;
+    if (h.kind === 'clinic') s += 5;
+  }
+  if (h.emergency === false) s += 10;
+  if (h.beds === 0) s += 100;
+  else if (h.beds != null && h.beds <= 3) s += 3;
+  if (h.price != null) s += h.price / 10000;
+  return s;
 }
 
-// Rank hospitals for an emergency. Lower score = better.
-//   score = ETA in minutes
-//           + 20 if the hospital lacks the needed specialty
-//           + 12 if the patient is critical and there is no ICU
-//           + 3  if beds are nearly full, +100 if no beds at all
-//           + small price weight
+function describe(h, x, need) {
+  const parts = [`${Math.max(1, Math.round(x.etaSec / 60))} min away`];
+  if (need !== 'general') {
+    if (h.specialties && h.specialties.length) {
+      parts.push(h.specialties.includes(need) ? `${need} care listed` : `no ${need} specialist listed`);
+    } else {
+      parts.push('specialties not listed');
+    }
+  }
+  if (h.icu === true) parts.push('ICU available');
+  else if (h.icu === false) parts.push('no ICU');
+  if (h.beds != null) parts.push(h.beds <= 3 ? 'beds limited' : `${h.beds} beds free`);
+  if (h.price != null) parts.push(`est. ${rupee(h.price)}`);
+  if (h.kind === 'clinic') parts.push('small clinic');
+  return parts.join(' · ');
+}
+
+function tagsOf(h) {
+  const tags = [];
+  if (h.icu === true) tags.push('ICU Available');
+  if (h.beds != null && h.beds <= 3) tags.push('Beds: Low');
+  if (h.emergency === true && h.source === 'osm') tags.push('Emergency');
+  if (h.kind === 'clinic') tags.push('Clinic');
+  return tags;
+}
+
+// Returns { ranked, budgetRelaxed }. `ranked` is sorted best first and has one
+// entry per hospital: { id, etaSec, distance, approx, score, why, tags }
 async function rankHospitals({ hospitals, from, need, priority, maxPrice }) {
   let budgetRelaxed = false;
-  let pool = hospitals.filter((h) => !maxPrice || h.price <= maxPrice);
+  // the budget only excludes hospitals whose price we KNOW is too high
+  let pool = hospitals.filter((h) => !maxPrice || h.price == null || h.price <= maxPrice);
   if (!pool.length) {
     pool = hospitals;
     budgetRelaxed = true;
   }
+  if (!pool.length) return { ranked: [], budgetRelaxed };
 
-  // 1) quick estimate for every hospital (time + specialty/ICU penalties),
-  // 2) real routes for the 5 most promising ones
-  const estimated = pool
-    .map((h) => {
-      const est = (geo.haversine(from, [h.lat, h.lng]) * 1.35) / 7;
-      let pre = est / 60;
-      if (!h.specialties.includes(need) && need !== 'general') pre += 20;
-      if (priority === 'critical' && !h.icu) pre += 12;
-      return { h, est, pre };
-    })
-    .sort((a, b) => a.pre - b.pre)
-    .slice(0, 5);
+  // 1) one request gives the travel time to every hospital
+  const table = await routing.getTable(from, pool.map((h) => [h.lat, h.lng]));
+  const items = pool.map((h, i) => ({
+    h,
+    etaSec: table[i].duration,
+    distance: table[i].distance,
+    approx: table[i].approx,
+  }));
+  items.forEach((x) => (x.score = scoreOf(x.h, x.etaSec, need, priority)));
+  items.sort((a, b) => a.score - b.score);
 
-  const ranked = await Promise.all(
-    estimated.map(async ({ h, est }) => {
-      let etaSec = est;
-      let distance = geo.haversine(from, [h.lat, h.lng]) * 1.35;
+  // 2) the 6 most promising get a real route, so their ETA includes traffic
+  await Promise.all(
+    items.slice(0, 6).map(async (x) => {
       try {
-        const routes = (await routing.getRoutes(from, [h.lat, h.lng])).map(routing.prepare);
-        routes.sort((a, b) => a.eta - b.eta);
-        etaSec = routes[0].eta;
-        distance = routes[0].distance;
+        const routes = (await routing.getRoutes(from, [x.h.lat, x.h.lng], { detours: false }))
+          .map(routing.prepare)
+          .sort((a, b) => a.eta - b.eta);
+        x.etaSec = routes[0].eta;
+        x.distance = routes[0].distance;
+        x.approx = false;
       } catch {
-        /* keep the estimate */
+        /* keep the table estimate */
       }
-      const specialtyMatch = h.specialties.includes(need);
-      let score = etaSec / 60;
-      if (!specialtyMatch && need !== 'general') score += 20;
-      if (priority === 'critical' && !h.icu) score += 12;
-      if (h.beds === 0) score += 100;
-      else if (h.beds <= 3) score += 3;
-      score += h.price / 10000;
-
-      const why = [
-        `${Math.max(1, Math.round(etaSec / 60))} min away`,
-        specialtyMatch ? `${need} care available` : `no ${need} specialist`,
-        h.icu ? 'ICU available' : 'no ICU',
-        h.beds <= 3 ? 'beds limited' : `${h.beds} beds free`,
-        `est. ${PRICE_WORD(h.price)}`,
-      ].join(' · ');
-
-      const tags = [];
-      if (h.icu) tags.push('ICU Available');
-      if (h.beds <= 3) tags.push('Beds: Low');
-      return { ...h, etaSec, distance, specialtyMatch, score: Math.round(score * 10) / 10, why, tags };
     })
   );
+  items.forEach((x) => (x.score = scoreOf(x.h, x.etaSec, need, priority)));
+  items.sort((a, b) => a.score - b.score);
 
-  ranked.sort((a, b) => a.score - b.score);
+  const ranked = items.map((x) => ({
+    id: x.h.id,
+    etaSec: Math.round(x.etaSec),
+    distance: Math.round(x.distance),
+    approx: !!x.approx,
+    score: Math.round(x.score * 10) / 10,
+    why: describe(x.h, x, need),
+    tags: tagsOf(x.h),
+  }));
   return { ranked, budgetRelaxed };
 }
 
-module.exports = { pickAmbulance, rankHospitals };
+module.exports = { rankHospitals };
